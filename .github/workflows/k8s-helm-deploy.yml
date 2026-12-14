@@ -1,0 +1,329 @@
+# k8s-helm-deploy: uniform direct-to-cluster Helm deploy for ONE app service.
+# .github/workflows/k8s-helm-deploy.yml — reusable (workflow_call).
+# Deploys a single service from the in-repo charts/service chart with
+# caller-supplied basics and platform-fixed everything else. Runs on the
+# in-cluster [self-hosted, talos] runners and authenticates with the runner
+# pod's projected SA token — no kubeconfig files, no tunnels (same runner/auth
+# shape as gitops-platform's deploy-platform.yml: helm v3.19.3,
+# kubectl v1.36.2).
+#
+# Checkout discipline (annotated-tag startup-failure gotcha): reusable
+# workflows run in the CALLER's workspace, so a bare ./ path 404s. This
+# workflow checks out its own repo (automation-config) at the caller-pinned
+# `configRef` SHA into ./config for the chart + platform values, and the
+# caller repo at the triggering SHA into ./caller for the dev values files.
+#
+# Layering (last wins): caller/deploy/values.yaml < caller
+# deploy/values-prd.yaml < config/platform/<service>.yaml < --set
+# image.tag/replicaCount. The platform file is last on purpose: dev cannot
+# drift platform settings.
+#
+# This is NOT the deleted k8s-deploy.yml (dead kustomize/ArgoCD bump model):
+# nothing is committed anywhere — helm talks to the cluster directly.
+
+name: k8s-helm-deploy
+
+"on":
+  workflow_call:
+    inputs:
+      service:
+        description: 'Release/service name, e.g. ledger-service'
+        type: string
+        required: true
+      namespace:
+        description: 'Target namespace, e.g. tindahan-app'
+        type: string
+        required: true
+      imageTag:
+        description: 'Immutable image tag to deploy (12-char commit SHA)'
+        type: string
+        required: true
+      replicaCount:
+        description: 'Dev knob: desired replicas (floor 1 for always-on services)'
+        type: number
+        default: 1
+      dry_run:
+        description: 'Server-side dry run only (validate, change nothing)'
+        type: boolean
+        default: false
+      configRef:
+        description: 'Pinned automation-config SHA providing charts/service + platform/ (callers pin by SHA, never @main)'
+        type: string
+        required: true
+      appId:
+        description: 'GitHub App id for the config-checkout installation token (platform-fixed)'
+        type: string
+        default: '3991981'
+      appInstallationId:
+        description: 'Installation id of the App on the Trei-Stacks org (platform-fixed; changes only on reinstall)'
+        type: string
+        default: '138723776'
+      gitopsRepo:
+        description: 'Repo committed back to for the tunnel ingress line (must carry a write deploy key matching the gitops_deploy_key secret)'
+        type: string
+        default: 'jayr-abawag/gitops-platform'
+    secrets:
+      arc_app_private_key:
+        description: 'App private key (same value in every caller repo, repo secret ARC_APP_PRIVATE_KEY); mints a 1h installation token for the config checkout — no PAT'
+        required: true
+      gitops_deploy_key:
+        description: 'Write deploy-key private half on gitopsRepo (repo secret GITOPS_DEPLOY_KEY, same value in every caller); empty skips the edge commit-back with a warning'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-helm-deploy-${{ inputs.namespace }}-${{ inputs.service }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, talos]
+    timeout-minutes: 20
+    steps:
+      - name: Check out caller repo (dev values)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: caller
+          sparse-checkout: deploy
+
+      - name: Mint GitHub App installation token (config checkout)
+        id: app_token
+        env:
+          APP_ID: ${{ inputs.appId }}
+          INSTALL_ID: ${{ inputs.appInstallationId }}
+          APP_KEY: ${{ secrets.arc_app_private_key }}
+        run: |
+          set -euo pipefail
+          KEY_FILE=$(mktemp); chmod 600 "$KEY_FILE"; printf '%s' "$APP_KEY" > "$KEY_FILE"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW=$(date +%s)
+          HEADER=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          PAYLOAD=$(printf '{"iat":%s,"exp":%s,"iss":%s}' "$NOW" "$((NOW + 540))" "$APP_ID" | b64url)
+          SIGNED=$(printf '%s.%s' "$HEADER" "$PAYLOAD")
+          JWT="$SIGNED.$(printf '%s' "$SIGNED" | openssl dgst -sha256 -sign "$KEY_FILE" | b64url)"
+          rm -f "$KEY_FILE"
+          TOKEN=$(curl -sf -X POST \
+            -H "Authorization: Bearer $JWT" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/app/installations/$INSTALL_ID/access_tokens" \
+            | sed -n 's/.*"token": *"\([^"]*\)".*/\1/p')
+          [ -n "$TOKEN" ] || { echo "::error::token exchange failed"; exit 1; }
+          echo "::add-mask::$JWT"
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Check out automation-config at pinned ref (chart + platform values)
+        uses: actions/checkout@v4
+        with:
+          repository: Trei-Stacks/automation-config
+          ref: ${{ inputs.configRef }}
+          token: ${{ steps.app_token.outputs.token }}
+          path: config
+          sparse-checkout: |
+            charts/service
+            platform
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.2 # = node kubelet version (kubectl get nodes)
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.3 # = the helm that owns the existing releases (helm ls)
+
+      # Fails fast on runner-identity/RBAC problems before helm runs.
+      - name: Preflight — cluster auth
+        run: kubectl get nodes
+
+      - name: Resolve dry-run flag
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then echo "DRY=--dry-run=server"; else echo "DRY="; fi >> "$GITHUB_ENV"
+
+      # Namespace is platform-owned: ensured + labelled here so no caller
+      # can drift it (helm --create-namespace cannot label). Create-only,
+      # never `apply` of a bare rendered manifest: apply prunes labels a
+      # previous apply manages, and this step stripped shared-gateway-access
+      # and 404'd the site (observed live on tindahan-app, 2026-12-13).
+      # Labels are set explicitly below, so this step only converges.
+      # No istio-injection: sidecars violate the restricted PSS the step
+      # enforces (harbor precedent — gateway label only, no mesh).
+      - name: Ensure namespace (platform-fixed labels)
+        run: |
+          set -euo pipefail
+          if ! kubectl get namespace "${{ inputs.namespace }}" >/dev/null 2>&1; then
+            kubectl create namespace "${{ inputs.namespace }}" $DRY
+          fi
+          kubectl label namespace "${{ inputs.namespace }}" \
+            pod-security.kubernetes.io/enforce=restricted \
+            pod-security.kubernetes.io/enforce-version=latest \
+            shared-gateway-access=true \
+            --overwrite $DRY
+
+      # Fail fast on docs-only SHAs (or not-yet-replicated tags): helm
+      # upgrade exits 0 even when the image does not exist, leaving a stuck
+      # ImagePullBackOff ReplicaSet beside the healthy one (observed live on
+      # ledger-service, 2026-12-13). Auth reuses the in-cluster harbor-pull
+      # secret — no new credentials, no new inputs. Queries the in-cluster
+      # harbor-core Service directly: the external hostname sits behind
+      # Cloudflare Access (302 to login for API callers), so it can never
+      # return a meaningful code here.
+      - name: Verify image tag exists in Harbor
+        run: |
+          set -euo pipefail
+          REPO=$(grep -E '^[[:space:]]*repository:' "config/platform/${{ inputs.service }}.yaml" | head -n 1 | awk '{print $2}')
+          [ -n "$REPO" ] || { echo "::error::no image.repository in config/platform/${{ inputs.service }}.yaml"; exit 1; }
+          REGISTRY="${REPO%%/*}"
+          PROJ_PATH="${REPO#*/}"
+          PROJECT="${PROJ_PATH%%/*}"
+          REPO_PATH="${PROJ_PATH#*/}"
+          ENCODED_REPO="${REPO_PATH//\//%2F}"
+          if ! kubectl -n "${{ inputs.namespace }}" get secret harbor-pull >/dev/null 2>&1; then
+            echo "::error::harbor-pull secret missing in namespace ${{ inputs.namespace }} — create harbor-pull + app secrets out of band (caller deploy/README.md) before deploying."
+            exit 1
+          fi
+          CREDS=$(kubectl -n "${{ inputs.namespace }}" get secret harbor-pull -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d | python3 -c 'import json,sys; a=json.load(sys.stdin)["auths"]; k=next((x for x in a if "harbor" in x), next(iter(a))); print(a[k]["username"] + ":" + a[k]["password"])')
+          BODY_FILE=$(mktemp)
+          CODE=$(curl -s -o "$BODY_FILE" -w '%{http_code}' --max-time 20 -u "$CREDS" "http://harbor-core.harbor/api/v2.0/projects/${PROJECT}/repositories/${ENCODED_REPO}/artifacts?q=tags%3D${{ inputs.imageTag }}")
+          COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$BODY_FILE")
+          rm -f "$BODY_FILE"
+          # NOTE: single-artifact GET (…/artifacts/<tag>) answers 403 to a
+          # pull-only robot even when the tag exists — the tag-filtered list
+          # is the endpoint the robot scope allows (200 + [] when absent).
+          if [ "$CODE" = "200" ] && [ "$COUNT" -ge 1 ] 2>/dev/null; then
+            echo "image ${REPO}:${{ inputs.imageTag }} exists in Harbor — proceeding."
+          else
+            echo "::error::image ${REPO}:${{ inputs.imageTag }} not found in Harbor (HTTP $CODE, matches $COUNT) — tag has no replicated image (docs-only push?). Deploy an existing tag via workflow_dispatch."
+            exit 1
+          fi
+
+      - name: Helm upgrade (chart + dev values + platform values + tag)
+        run: |
+          set -euo pipefail
+          helm upgrade --install "${{ inputs.service }}" ./config/charts/service \
+            --namespace "${{ inputs.namespace }}" --create-namespace \
+            -f caller/deploy/values.yaml \
+            -f caller/deploy/values-prd.yaml \
+            -f "config/platform/${{ inputs.service }}.yaml" \
+            --set image.tag="${{ inputs.imageTag }}" \
+            --set replicaCount=${{ inputs.replicaCount }} \
+            --set autoscaling.minReplicas=${{ inputs.replicaCount }} \
+            $DRY
+
+      # Informational only: a green helm upgrade is the test's pass
+      # criterion. Pods may wait on owner handoffs (image absent, secrets
+      # missing) — report that state, never fail it here.
+      - name: Verify — release status + pod state
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          helm -n "${{ inputs.namespace }}" status "${{ inputs.service }}"
+          kubectl -n "${{ inputs.namespace }}" get pods -l "app=${{ inputs.service }}" -o wide
+          kubectl -n "${{ inputs.namespace }}" rollout status "deploy/${{ inputs.service }}" --timeout=90s || true
+          echo "--- pod detail (scheduling / image-pull state) ---"
+          kubectl -n "${{ inputs.namespace }}" get pods -l "app=${{ inputs.service }}" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" phase="}{.status.phase}{" waiting="}{.status.containerStatuses[0].state.waiting.reason}{"\n"}{end}' || true
+
+      # Edge sync (option A): the chart renders the HTTPRoute from the
+      # caller-owned `hostname` value; the tunnel still needs a matching
+      # ingress line in the cloudflared ConfigMap (gitops-platform owns the
+      # file, wildcard DNS already covers the name). This step patches the
+      # LIVE ConfigMap + restarts the connector, then commits the same line
+      # back to gitops-platform so git stays source of truth. Skipped when
+      # the service declares no hostname, and entirely on dry_run.
+      - name: Edge sync — cloudflared ingress for hostname
+        if: ${{ inputs.dry_run != true }}
+        id: edge_sync
+        env:
+          GITOPS_DEPLOY_KEY: ${{ secrets.gitops_deploy_key }}
+        run: |
+          set -euo pipefail
+          SVC="${{ inputs.service }}"
+          # Hostname comes from the live route helm just applied — no YAML
+          # parsing of caller values, no new inputs.
+          HOST=$(kubectl -n "${{ inputs.namespace }}" get httproute "$SVC" \
+            -o jsonpath='{.spec.hostnames[0]}' 2>/dev/null || true)
+          if [ -z "$HOST" ]; then
+            echo "no HTTPRoute/$SVC (empty hostname) — edge sync skipped"
+            echo "host=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
+          command -v python3 >/dev/null || { echo "::error::python3 missing on runner"; exit 1; }
+          # Idempotent ingress-line ensure on the live ConfigMap. Gateway
+          # target is platform-fixed (same path every app route uses).
+          kubectl -n cloudflared get configmap cloudflared-config -o json | python3 -c "
+          import json,sys
+          cm = json.load(sys.stdin)
+          cfg = cm['data']['config.yaml']
+          host = '$HOST'
+          svc = '$SVC'
+          ns = '${{ inputs.namespace }}'
+          if 'hostname: ' + host in cfg:
+              print('ingress line already present — no change')
+          else:
+              line = '      # ' + svc + ' (' + ns + '): same gateway path.\n      - hostname: ' + host + '\n        service: http://edge-gateway-istio.ingress.svc:80\n'
+              anchor = '      - service: http_status:404'
+              assert anchor in cfg, 'fallback anchor missing in cloudflared config'
+              cm['data']['config.yaml'] = cfg.replace(anchor, line + anchor)
+              print(json.dumps(cm))
+          " > /tmp/cm-patch.json
+          if grep -q 'no change' /tmp/cm-patch.json 2>/dev/null; then
+            echo "live ConfigMap already routes $HOST"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            kubectl apply -f /tmp/cm-patch.json
+            kubectl -n cloudflared rollout restart deploy/cloudflared
+            echo "live ConfigMap patched + connector restarted for $HOST"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f /tmp/cm-patch.json
+          # Commit-back so gitops-platform stays source of truth, via the
+          # repo's write deploy key (single-repo SSH credential, no expiry,
+          # no cross-owner App install). Empty key = warn and stop: live
+          # is patched, git drifts until wired.
+          if [ -z "$GITOPS_DEPLOY_KEY" ]; then
+            echo "::warning::gitops_deploy_key secret unset — live tunnel patched but gitops-platform not updated (git drift). Add the write deploy key to silence this."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEY_FILE=$(mktemp); chmod 600 "$KEY_FILE"; printf '%s\n' "$GITOPS_DEPLOY_KEY" > "$KEY_FILE"
+          # Parse-guard: a truncated/pasted secret fails here with a clear
+          # message instead of a cryptic libcrypto error mid-clone.
+          ssh-keygen -y -f "$KEY_FILE" >/dev/null 2>&1 || { echo "::error::gitops_deploy_key does not parse as an SSH private key — re-set the GITOPS_DEPLOY_KEY secret from the private key file"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $KEY_FILE -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ConnectTimeout=20"
+          mkdir -p "$HOME/.ssh"
+          # Fail fast if the runner has no SSH egress — without this the
+          # clone below hangs until the job timeout (observed live).
+          timeout 30 ssh-keyscan -t ed25519 github.com > "$HOME/.ssh/known_hosts" 2>/dev/null || { echo "::error::ssh-keyscan github.com failed — runner has no SSH egress"; exit 1; }
+          rm -rf gitops && timeout 120 git clone --depth 1 --sparse \
+            "git@github.com:${{ inputs.gitopsRepo }}.git" gitops
+          rm -f "$KEY_FILE"; unset GITOPS_DEPLOY_KEY
+          git -C gitops sparse-checkout set deploy/edge
+          python3 - "$HOST" "$SVC" "${{ inputs.namespace }}" <<'EOF'
+          import sys
+          host, svc, ns = sys.argv[1], sys.argv[2], sys.argv[3]
+          p = 'gitops/deploy/edge/cloudflared.yaml'
+          text = open(p).read()
+          if 'hostname: ' + host in text:
+              print('git already has the ingress line')
+          else:
+              line = '      # ' + svc + ' (' + ns + '): same gateway path.\n      - hostname: ' + host + '\n        service: http://edge-gateway-istio.ingress.svc:80\n'
+              anchor = '      - service: http_status:404'
+              assert anchor in text, 'fallback anchor missing in git cloudflared.yaml'
+              open(p, 'w').write(text.replace(anchor, line + anchor, 1))
+              print('git ingress line added')
+          EOF
+          if git -C gitops diff --quiet; then
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+          else
+            git -C gitops -c user.name='trei-stack-app[bot]' \
+              -c user.email='trei-stack-app[bot]@users.noreply.github.com' \
+              commit -am "feat(edge): tunnel ingress for $HOST ($SVC)"
+            for i in 1 2 3; do
+              timeout 120 git -C gitops pull --rebase origin main && \
+              timeout 120 git -C gitops push origin HEAD:main && break || sleep 5
+            done
+            git -C gitops status -sb | head -n 1
+            echo "committed=true" >> "$GITHUB_OUTPUT"
+          fi

@@ -1,0 +1,98 @@
+# templates/v3.0.0 — reusable JFrog Xray SCA gate
+# Reusable JFrog Xray SCA gate: source audit (npm) + local image scan via JFrog CLI.
+# .github/workflows/jfrog-xray.yml — reusable (workflow_call) SCA gate.
+
+name: jfrog-xray
+
+"on":
+  workflow_call:
+    inputs:
+      registry:
+        description: JFrog Artifactory/Xray registry host
+        type: string
+        default: jfrog.treistack.com
+      auditDirs:
+        description: Space-separated directories to audit dependency graphs
+        type: string
+        default: '.'
+      dockerfile:
+        description: Path to Dockerfile for local image build
+        type: string
+        default: Dockerfile
+      xrayWatches:
+        description: JFrog Xray watch name (enables gating when set)
+        type: string
+        default: ''
+      runner:
+        description: Runner label for the scan job
+        type: string
+        default: Trei-Stacks
+    secrets:
+      registry_username:
+        description: JFrog registry username
+        required: true
+      registry_password:
+        description: JFrog registry password
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xray-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: jfrog/setup-jfrog-cli@v4
+
+      - name: Configure JFrog CLI
+        env:
+          JF_URL: https://${{ inputs.registry }}
+          JF_USER: ${{ secrets.registry_username }}
+          JF_PASS: ${{ secrets.registry_password }}
+        run: |
+          set -euo pipefail
+          # Fixed config name ci-xray avoids per-app collisions in reusable workflow runs
+          jf c add ci-xray --url="$JF_URL" --user="$JF_USER" --password="$JF_PASS" --overwrite --interactive=false
+          jf c use ci-xray
+          jf rt ping
+
+      - name: Audit dependency graphs
+        env:
+          AUDIT_DIRS: ${{ inputs.auditDirs }}
+          XRAY_WATCHES: ${{ inputs.xrayWatches }}
+        run: |
+          set -euo pipefail
+          for dir in $AUDIT_DIRS; do
+            echo "Auditing $dir..."
+            if [ -n "${XRAY_WATCHES:-}" ]; then
+              jf audit --npm --working-dirs="$dir" --watches "$XRAY_WATCHES" --fail=true --extended-table
+            else
+              jf audit --npm --working-dirs="$dir" --vuln --min-severity=High --extended-table
+            fi
+          done
+
+      - name: Build image for scan
+        # Generic reusable tag xray-scan:ci deliberately replaces reference app-specific tag
+        run: docker build -f ${{ inputs.dockerfile }} -t xray-scan:ci .
+
+      - name: Scan image
+        env:
+          XRAY_WATCHES: ${{ inputs.xrayWatches }}
+        run: |
+          set -euo pipefail
+          if [ -n "${XRAY_WATCHES:-}" ]; then
+            jf docker scan xray-scan:ci --watches "$XRAY_WATCHES" --fail=true --min-severity=High
+          else
+            jf docker scan xray-scan:ci --vuln --min-severity=High
+          fi
