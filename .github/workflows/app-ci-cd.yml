@@ -12,6 +12,8 @@
 #   runDeploy (default false) — k8s-helm-deploy direct-to-cluster leg.
 # `test: off` on a caller means runTests: false, which skips the test leg
 # that would otherwise require a test path the caller may not have.
+# enable_test: false ≡ runTests: false (caller alias; test leg skipped,
+# build gate (skipped||success) && runBuild still runs).
 # `smoke: off` means smokeCommand: '' (docker-build skips the smoke step).
 #
 # Cross-repo refs are full owner/repo/path@SHA pins, never ./ and never
@@ -27,6 +29,16 @@
 # The deploy leg takes needs.build.outputs.version_tag (the tag actually
 # pushed), never the raw input, so build and deploy cannot drift.
 #
+# Versioning (no version inputs — imageTag already encodes it):
+#   imageTag '' (default) → commit-tag mode: docker-build resolves the
+#     12-char commit SHA and pushes registry/imageName:<sha>.
+#   imageTag '<tag>' (caller-set) → pinned mode: that exact immutable tag
+#     is pushed (semver recommended, any immutable tag works).
+#   Deploy always consumes needs.build.outputs.version_tag (the tag actually
+#     pushed), never the raw imageTag input, so build and deploy cannot
+#     drift under either mode.
+#   Glossary: runBuild/runScan/runDeploy select their legs the same way
+#     runTests does — false skips that leg, true runs it.
 # needs: is strict (a skipped dependency skips the dependent), so the build
 # and deploy gates restate result checks instead of relying on success() —
 # otherwise runTests: false would silently skip the build.
