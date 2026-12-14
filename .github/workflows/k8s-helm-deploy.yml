@@ -9,14 +9,15 @@
 #
 # Checkout discipline (annotated-tag startup-failure gotcha): reusable
 # workflows run in the CALLER's workspace, so a bare ./ path 404s. This
-# workflow checks out its own repo (automation-config) at the caller-pinned
-# `configRef` SHA into ./config for the chart + platform values, and the
-# caller repo at the triggering SHA into ./caller for the dev values files.
+# workflow checks out the platform repo (automation-config) at the
+# caller-pinned `configRef` SHA into ./config for the chart + platform
+# values, and the caller repo at the triggering SHA into ./caller for the
+# dev values files.
 #
-# Layering (last wins): caller/deploy/values.yaml < caller
-# deploy/values-prd.yaml < config/platform/<service>.yaml < --set
-# image.tag/replicaCount. The platform file is last on purpose: dev cannot
-# drift platform settings.
+# Layering (last wins): caller/charts/values.yaml < caller
+# charts/env/values-<environment>.yaml < config/platform/<service>.yaml <
+# --set image.tag/replicaCount. The platform file is last on purpose: dev
+# cannot drift platform settings.
 #
 # This is NOT the deleted k8s-deploy.yml (dead kustomize/ArgoCD bump model):
 # nothing is committed anywhere — helm talks to the cluster directly.
@@ -35,7 +36,7 @@ name: k8s-helm-deploy
         type: string
         required: true
       imageTag:
-        description: 'Immutable image tag to deploy (12-char commit SHA)'
+        description: 'Immutable image tag to deploy (resolved by the caller; normally its package.json version)'
         type: string
         required: true
       replicaCount:
@@ -46,6 +47,10 @@ name: k8s-helm-deploy
         description: 'Server-side dry run only (validate, change nothing)'
         type: boolean
         default: false
+      environment:
+        description: 'Deployment environment selecting caller/charts/env/values-<environment>.yaml (e.g. prd, dev)'
+        type: string
+        default: prd
       configRef:
         description: 'Pinned automation-config SHA providing charts/service + platform/ (callers pin by SHA, never @main)'
         type: string
@@ -88,7 +93,7 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
           path: caller
-          sparse-checkout: deploy
+          sparse-checkout: charts
 
       - name: Mint GitHub App installation token (config checkout)
         id: app_token
@@ -203,8 +208,8 @@ jobs:
           set -euo pipefail
           helm upgrade --install "${{ inputs.service }}" ./config/charts/service \
             --namespace "${{ inputs.namespace }}" --create-namespace \
-            -f caller/deploy/values.yaml \
-            -f caller/deploy/values-prd.yaml \
+            -f caller/charts/values.yaml \
+            -f caller/charts/env/values-${{ inputs.environment }}.yaml \
             -f "config/platform/${{ inputs.service }}.yaml" \
             --set image.tag="${{ inputs.imageTag }}" \
             --set replicaCount=${{ inputs.replicaCount }} \
