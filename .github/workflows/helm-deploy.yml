@@ -92,7 +92,7 @@ jobs:
       # action paths resolve against the CALLER's workspace and would 404.
       # Pinned by SHA, never @main: this repo cuts no template tags, so a
       # tag ref would dangle. Bump the SHA when bump-values changes.
-      uses: jayr-abawag/.github/actions/helm/bump-values@c549750a9f193d511506ce7ceda817764a3c4510
+      uses: jayr-abawag/.github/actions/helm/bump-values@ae82811b5ed161c7ceb823e00a9815cc3b5d2a78
       with:
         values-path: ${{ inputs.valuesPath }}
         image-tag-path: ${{ inputs.imageTagPath }}

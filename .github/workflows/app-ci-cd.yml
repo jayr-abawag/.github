@@ -122,7 +122,7 @@ jobs:
     permissions:
       contents: read
     # RAA node-ci blob pin — bump when node-ci.yml changes.
-    uses: jayr-abawag/.github/.github/workflows/node-ci.yml@c549750a9f193d511506ce7ceda817764a3c4510
+    uses: jayr-abawag/.github/.github/workflows/node-ci.yml@ae82811b5ed161c7ceb823e00a9815cc3b5d2a78
     with:
       packageManager: ${{ inputs.packageManager }}
       nodeVersion: ${{ inputs.nodeVersion }}
@@ -140,7 +140,7 @@ jobs:
       contents: read
       packages: write
     # RAA docker-build blob pin — bump when docker-build.yml changes.
-    uses: jayr-abawag/.github/.github/workflows/docker-build.yml@c549750a9f193d511506ce7ceda817764a3c4510
+    uses: jayr-abawag/.github/.github/workflows/docker-build.yml@ae82811b5ed161c7ceb823e00a9815cc3b5d2a78
     with:
       registry: ${{ inputs.registry }}
       imageName: ${{ inputs.imageName }}

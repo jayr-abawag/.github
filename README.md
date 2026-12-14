@@ -1,8 +1,9 @@
-# reusable-automation-actions
+# .github
 
 Personal reusable GitHub Actions library: composite actions + reusable
 (`workflow_call`) workflows for Docker builds, Helm/K8s GitOps deploys,
 Terraform, and Node CI.
+Access requires user-level Actions access on this repo (per the probe finding).
 
 ## Layout
 
@@ -33,10 +34,10 @@ auth comes from env vars/inputs the caller maps from secrets:
 
 ```yaml
 # reusable workflow (pin by SHA, never @main)
-- uses: jayr-abawag/.github/.github/workflows/helm-app.yml@c549750a9f193d511506ce7ceda817764a3c4510
+- uses: jayr-abawag/.github/.github/workflows/helm-app.yml@ae82811b5ed161c7ceb823e00a9815cc3b5d2a78
 
 # composite (in your own workflow)
-- uses: jayr-abawag/.github/actions/terraform/plan@c549750a9f193d511506ce7ceda817764a3c4510
+- uses: jayr-abawag/.github/actions/terraform/plan@ae82811b5ed161c7ceb823e00a9815cc3b5d2a78
 ```
 
 Note: a reusable workflow that calls a same-repo composite from another repo
