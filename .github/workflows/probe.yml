@@ -1,0 +1,23 @@
+name: probe
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: "Name to greet"
+        required: false
+        default: "world"
+        type: string
+    outputs:
+      greeting:
+        description: "Greeting message"
+        value: ${{ jobs.greet.outputs.greeting }}
+
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    outputs:
+      greeting: ${{ steps.greet.outputs.greeting }}
+    steps:
+      - id: greet
+        run: echo "greeting=hello ${{ inputs.name }}" >> "$GITHUB_OUTPUT"
