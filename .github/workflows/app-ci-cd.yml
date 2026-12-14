@@ -17,6 +17,12 @@
 # enable_test: false ≡ runTests: false (caller alias; test leg skipped,
 # build gate (skipped||success) && runBuild still runs).
 # `smoke: off` means smokeCommand: '' (docker-build skips the smoke step).
+#   runSmoke  (default false) — compose smoke leg (OFF until the app repo
+#     opts in: runSmoke true + smokeScript + composeRef). Builds the local
+#     :smoke tag, ups compose/<smokeComposeFile> from automation-config at
+#     composeRef, runs smokeScript, then tears down (always).
+# appId/appInstallationId are platform-fixed Trei-Stacks values (same as
+# k8s-helm-deploy) for the compose-config checkout token.
 #
 # Cross-repo refs are full owner/repo/path@SHA pins, never ./ and never
 # @main: a reusable workflow that consumes a same-repo step-level composite
@@ -129,6 +135,30 @@ name: app-ci-cd
         description: automation-config SHA for the chart checkout, required when runDeploy (forwarded to k8s-helm-deploy)
         type: string
         required: false
+      runSmoke:
+        description: Run the compose smoke leg (false = skip; the app repo enables it)
+        type: boolean
+        default: false
+      smokeScript:
+        description: Shell command run against the compose smoke stack (required when runSmoke)
+        type: string
+        default: ''
+      smokeComposeFile:
+        description: Compose file path inside automation-config for the smoke stack
+        type: string
+        default: compose/smoke.yaml
+      composeRef:
+        description: automation-config SHA for the smoke compose checkout, required when runSmoke
+        type: string
+        required: false
+      appId:
+        description: 'GitHub App id for the compose-config checkout token (platform-fixed)'
+        type: string
+        default: '3991981'
+      appInstallationId:
+        description: 'Installation id of the App on the Trei-Stacks org (platform-fixed; changes only on reinstall)'
+        type: string
+        default: '138723776'
     outputs:
       image:
         description: Full pushed image ref (registry/name:tag)
@@ -223,3 +253,55 @@ jobs:
     secrets:
       arc_app_private_key: ${{ secrets.arc_app_private_key }}
       gitops_deploy_key: ${{ secrets.gitops_deploy_key }}
+
+  smoke:
+    name: Compose smoke
+    needs: build
+    if: ${{ needs.build.result == 'success' && inputs.runSmoke }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out caller repo
+        uses: actions/checkout@v4
+
+      - name: Require composeRef when runSmoke
+        run: |
+          [ -n "${{ inputs.composeRef }}" ] || { echo "::error::composeRef is required when runSmoke"; exit 1; }
+
+      - name: Build local :smoke image
+        run: docker build -f ${{ inputs.dockerfile }} -t ${{ inputs.registry }}/${{ inputs.imageName }}:smoke .
+
+      - name: Mint App token (compose-config checkout)
+        id: app_token
+        # app-token blob pin — bump when actions/app-token/action.yml changes.
+        uses: jayr-abawag/.github/actions/app-token@4f540c88fd68a89abaca5ae373248d6ba8ff6813
+        with:
+          app-id: ${{ inputs.appId }}
+          installation-id: ${{ inputs.appInstallationId }}
+          private-key: ${{ secrets.arc_app_private_key }}
+
+      - name: Check out automation-config compose file
+        uses: actions/checkout@v4
+        with:
+          repository: Trei-Stacks/automation-config
+          ref: ${{ inputs.composeRef }}
+          token: ${{ steps.app_token.outputs.token }}
+          path: compose-cfg
+          sparse-checkout: compose
+
+      - name: Up — smoke stack
+        env:
+          POSTGRES_PASSWORD: scratch
+          POSTGRES_DB: tindahan
+          DATABASE_URL: postgres://postgres:scratch@pg:5432/tindahan
+          APP_IMAGE: ${{ inputs.registry }}/${{ inputs.imageName }}:smoke
+          APP_PORT: 8788
+        run: docker compose -f compose-cfg/${{ inputs.smokeComposeFile }} up -d --wait
+
+      - name: Run smoke script
+        run: ${{ inputs.smokeScript }}
+
+      - name: Down — tear down smoke stack
+        if: always()
+        run: docker compose -f compose-cfg/${{ inputs.smokeComposeFile }} down -v
