@@ -22,7 +22,7 @@
 # ("Unable to resolve action", no diagnostic). RAA pins below track the
 # node-ci/docker-build blobs — bump them when those files change; the
 # automation-config pin tracks k8s-helm-deploy/jfrog-xray the same way. The
-# chart checkout inside k8s-helm-deploy uses deployTarget.configRef, which the
+# chart checkout inside k8s-helm-deploy uses configRef, which the
 # caller dual-pins alongside the uses: ref (see the caller's header).
 #
 # Tag flow: imageTag empty → docker-build resolves the 12-char commit SHA.
@@ -97,12 +97,31 @@ name: app-ci-cd
         type: boolean
         default: false
       runDeploy:
-        description: Run the k8s-helm-deploy leg (requires deployTarget)
+        description: Run the k8s-helm-deploy leg (requires service/namespace/replicaCount/dry_run/configRef)
         type: boolean
         default: false
-      deployTarget:
-        description: 'Deploy knobs object, e.g. { service: ledger-service, namespace: tindahan-app, replicaCount: 1, dry_run: false, configRef: <SHA> }'
-        type: object
+      service:
+        description: Service name, required when runDeploy (forwarded to k8s-helm-deploy)
+        type: string
+        required: false
+      namespace:
+        description: Namespace, required when runDeploy (forwarded to k8s-helm-deploy)
+        type: string
+        required: false
+      replicaCount:
+        description: Replica count, required when runDeploy (forwarded to k8s-helm-deploy)
+        type: number
+        default: 1
+        required: false
+      dry_run:
+        description: Server-side dry run, required when runDeploy (forwarded to k8s-helm-deploy)
+        type: boolean
+        default: false
+        required: false
+      configRef:
+        description: automation-config SHA for the chart checkout, required when runDeploy (forwarded to k8s-helm-deploy)
+        type: string
+        required: false
     outputs:
       image:
         description: Full pushed image ref (registry/name:tag)
@@ -179,7 +198,7 @@ jobs:
       registry_password: ${{ secrets.registry_password }}
 
   deploy:
-    name: Deploy (${{ inputs.deployTarget.service }})
+    name: Deploy (${{ inputs.service }})
     needs: [build, scan]
     if: ${{ needs.build.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'skipped') && inputs.runDeploy }}
     permissions:
@@ -187,12 +206,12 @@ jobs:
     # automation-config k8s-helm-deploy pin — bump when that file changes.
     uses: Trei-Stacks/automation-config/.github/workflows/k8s-helm-deploy.yml@e370d9968039b872fbe8d49f8a15a3ff32776c6a
     with:
-      service: ${{ inputs.deployTarget.service }}
-      namespace: ${{ inputs.deployTarget.namespace }}
+      service: ${{ inputs.service }}
+      namespace: ${{ inputs.namespace }}
       imageTag: ${{ needs.build.outputs.version_tag }}
-      replicaCount: ${{ inputs.deployTarget.replicaCount }}
-      dry_run: ${{ inputs.deployTarget.dry_run }}
-      configRef: ${{ inputs.deployTarget.configRef }}
+      replicaCount: ${{ inputs.replicaCount }}
+      dry_run: ${{ inputs.dry_run }}
+      configRef: ${{ inputs.configRef }}
     secrets:
       arc_app_private_key: ${{ secrets.arc_app_private_key }}
       gitops_deploy_key: ${{ secrets.gitops_deploy_key }}
