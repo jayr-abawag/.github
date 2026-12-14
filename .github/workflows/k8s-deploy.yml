@@ -1,0 +1,155 @@
+# templates/v3.0.0 — GitOps k8s deploy, ONE GitHub Environment per call (bump + push + health check)
+# .github/workflows/k8s-deploy.yml — reusable (workflow_call) deploy.
+# Checks out the manifests repo with the caller's write token, bumps the
+# image ref (kustomize edit set image), commits and pushes — ArgoCD applies.
+# No cluster credentials exist anywhere in this workflow; the cluster never
+# sees the runner.
+#
+# The kustomize install + bump steps are INLINED below rather than calling
+# the actions/k8s/deploy composite: GitHub fails startup validation of a
+# reusable workflow that consumes a step-level same-repo composite when the
+# workflow is called from another repository ("Unable to resolve action",
+# regardless of ref form). The composite remains for callers that want the
+# bump as a step in their own workflow. The health check is likewise inlined
+# (it previously reached into the composite's repo via github.action_path,
+# which never existed on a remote caller's runner).
+# Auth: the caller passes `gh_token` (PAT/app token with contents:write on the
+# manifests repo) as a workflow_call secret — secrets cannot ride inputs.
+# The job owns `environment:` so GitHub Environment protection rules
+# (approvals) and environment-scoped secrets bind automatically.
+# Sequential env chaining (Dev → Prod): call this workflow once per
+# environment with `needs:` (Option B); a matrix would run
+# environments in parallel.
+
+name: k8s-deploy
+
+on:
+  workflow_call:
+    inputs:
+      environmentName:
+        description: GitHub Environment (protection rules/approvals bind here)
+        type: string
+        required: true
+      manifestsRepo:
+        description: Manifests repo as owner/name (e.g. Trei-Stacks/gitops-app-deploy)
+        type: string
+        required: true
+      manifestsPath:
+        description: Directory in the manifests repo holding the kustomization.yaml images entry
+        type: string
+        required: true
+      manifestsBranch:
+        description: Branch of the manifests repo to update
+        type: string
+        default: 'main'
+      imageName:
+        description: kustomize images[].name key to rewrite
+        type: string
+        required: true
+      imageRef:
+        description: Full new image ref (registry/name:tag) — docker-build's `image` output
+        type: string
+        required: true
+      kustomizeVersion:
+        description: kustomize release used for the edit
+        type: string
+        default: 'v5.4.3'
+      commitMessage:
+        description: Commit message on the manifests repo (empty = chore(deploy) default)
+        type: string
+        default: ''
+      healthCheckUrl:
+        description: URL to poll after push (empty = skip validation)
+        type: string
+        default: ''
+      healthCheckRetries:
+        description: Health-check attempts (15s apart) before failing — defaults to a 10-minute window because the check races the GitOps controller's reconcile cycle (~3 min sync interval + image pull + rollout); a 150s window fails a successful deploy
+        type: number
+        default: 40
+      runner:
+        description: GitHub runner label
+        type: string
+        default: 'ubuntu-latest'
+    secrets:
+      gh_token:
+        description: Token with contents:write on manifestsRepo
+        required: true
+
+permissions:
+  # This workflow's only purpose is a contents:write bump push; the
+  # file-level block caps the token for the whole graph.
+  contents: write
+
+concurrency:
+  # Serialize per deploy target: parallel bumps to the same manifests path
+  # would race on git push
+  group: k8s-deploy-${{ inputs.manifestsRepo }}-${{ inputs.manifestsPath }}-${{ inputs.environmentName }}
+  cancel-in-progress: false
+
+jobs:
+  k8s_deploy:
+    name: Deploy to ${{ inputs.environmentName }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    environment: ${{ inputs.environmentName }}
+    steps:
+
+    - name: Check out manifests repo
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.manifestsRepo }}
+        ref: ${{ inputs.manifestsBranch }}
+        token: ${{ secrets.gh_token }}
+        persist-credentials: true
+
+    - name: Install kustomize
+      env:
+        KUSTOMIZE_VERSION: ${{ inputs.kustomizeVersion }}
+      run: |
+        set -euo pipefail
+        curl -sfL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+          | tar -xz -C "${RUNNER_TEMP}"
+        sudo install "${RUNNER_TEMP}/kustomize" /usr/local/bin/kustomize
+        kustomize version
+
+    - name: Bump image ref
+      id: bump
+      working-directory: ${{ inputs.manifestsPath }}
+      env:
+        IMAGE_NAME: ${{ inputs.imageName }}
+        IMAGE_REF: ${{ inputs.imageRef }}
+        COMMIT_MESSAGE: ${{ inputs.commitMessage }}
+      run: |
+        set -euo pipefail
+        kustomize edit set image "${IMAGE_NAME}=${IMAGE_REF}"
+        if git diff --quiet; then
+          echo "::error::kustomization.yaml already pins ${IMAGE_REF} — nothing to deploy."
+          exit 1
+        fi
+        git diff
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        MSG="${COMMIT_MESSAGE:-chore(deploy): bump ${IMAGE_NAME} to ${IMAGE_REF}}"
+        git add -A
+        git commit -m "$MSG"
+        git push
+        echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Deployment validation (health check)
+      if: ${{ inputs.healthCheckUrl != '' }}
+      env:
+        HEALTH_CHECK_URL: ${{ inputs.healthCheckUrl }}
+        HEALTH_CHECK_RETRIES: ${{ inputs.healthCheckRetries }}
+      run: |
+        set -euo pipefail
+        for attempt in $(seq 1 "$HEALTH_CHECK_RETRIES"); do
+          if curl -sf -o /dev/null --max-time 10 "$HEALTH_CHECK_URL"; then
+            echo "OK: $HEALTH_CHECK_URL answered on attempt $attempt"
+            exit 0
+          fi
+          echo "attempt $attempt/$HEALTH_CHECK_RETRIES: $HEALTH_CHECK_URL not ready yet"
+          [ "$attempt" -eq "$HEALTH_CHECK_RETRIES" ] && break
+          sleep 15
+        done
+        echo "ERROR: $HEALTH_CHECK_URL never became healthy after $HEALTH_CHECK_RETRIES attempts" >&2
+        exit 1

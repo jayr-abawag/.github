@@ -1,0 +1,86 @@
+# templates/v3.0.0 — Node CI: install (yarn 4 / npm / pnpm) → optional lint → test
+# .github/workflows/node-ci.yml — reusable (workflow_call) Node.js gate, built
+# for yarn 4 (corepack) Backstage/React repos; npm and pnpm supported via
+# packageManager. Consumers pin a released tag (@templates/v1.2.0).
+
+name: node-ci
+
+on:
+  workflow_call:
+    inputs:
+      packageManager:
+        # workflow_call inputs don't support type: choice (dispatch-only) —
+        # yarn | npm | pnpm; drives cache, corepack, and the install command
+        description: yarn | npm | pnpm
+        type: string
+        default: yarn
+      nodeVersion:
+        description: Node version for actions/setup-node
+        type: string
+        default: '24'
+      workingDirectory:
+        description: App root in the consumer repo
+        type: string
+        default: '.'
+      lintCommand:
+        description: Lint command run in workingDirectory (empty = skip lint)
+        type: string
+        default: ''
+      testCommand:
+        description: package.json test script to run via the package manager
+        type: string
+        default: 'test'
+      runner:
+        description: GitHub runner label
+        type: string
+        default: 'ubuntu-latest'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Keyed on the caller's repo+ref: one reusable file runs in many consumer repos
+  group: node-ci-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node_ci:
+    name: Node CI (${{ inputs.packageManager }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.nodeVersion }}
+        cache: ${{ inputs.packageManager }}
+        # yarn 4 (berry) broke setup-node's `yarn cache dir` probing — it needs
+        # the lockfile path explicitly; npm/pnpm use setup-node's auto-discovery
+        cache-dependency-path: ${{ inputs.packageManager == 'yarn' && format('{0}/yarn.lock', inputs.workingDirectory) || '' }}
+
+    - name: Enable corepack (yarn 4 / pnpm)
+      if: ${{ inputs.packageManager != 'npm' }}
+      run: corepack enable
+
+    - name: Install dependencies
+      working-directory: ${{ inputs.workingDirectory }}
+      run: |
+        set -euo pipefail
+        if [ "${{ inputs.packageManager }}" = "yarn" ]; then
+          yarn install --immutable
+        elif [ "${{ inputs.packageManager }}" = "pnpm" ]; then
+          pnpm install --frozen-lockfile
+        else
+          npm ci
+        fi
+
+    - name: Lint
+      if: ${{ inputs.lintCommand != '' }}
+      working-directory: ${{ inputs.workingDirectory }}
+      run: ${{ inputs.lintCommand }}
+
+    - name: Test
+      working-directory: ${{ inputs.workingDirectory }}
+      run: ${{ inputs.packageManager }} run ${{ inputs.testCommand }}

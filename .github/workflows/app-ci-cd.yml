@@ -1,0 +1,186 @@
+# app-ci-cd: generic Node → Docker → (scan) → Helm CI/CD orchestrator.
+# jayr-abawag/.github/.github/workflows/app-ci-cd.yml — reusable (workflow_call).
+# Composes node-ci → docker-build → optional jfrog-xray scan → k8s-helm-deploy
+# with needs: chaining. No repo-specific default lives in this file: the
+# registry, imageName, and every deploy knob arrive from the caller.
+#
+# Leg selection (booleans; the safe CI/CD split is the default):
+#   runTests  (default true)  — node-ci leg (install + `testCommand`).
+#   runBuild  (default true)  — docker-build push of registry/imageName:imageTag.
+#   runScan   (default false) — jfrog-xray audit+scan leg. Needs a live JFrog
+#     backend, so it stays off until the SCA decision lands.
+#   runDeploy (default false) — k8s-helm-deploy direct-to-cluster leg.
+# `test: off` on a caller means runTests: false, which skips the test leg
+# that would otherwise require a test path the caller may not have.
+# `smoke: off` means smokeCommand: '' (docker-build skips the smoke step).
+#
+# Cross-repo refs are full owner/repo/path@SHA pins, never ./ and never
+# @main: a reusable workflow that consumes a same-repo step-level composite
+# fails GitHub startup validation when called from another repository
+# ("Unable to resolve action", no diagnostic). RAA pins below track the
+# node-ci/docker-build blobs — bump them when those files change; the
+# automation-config pin tracks k8s-helm-deploy/jfrog-xray the same way. The
+# chart checkout inside k8s-helm-deploy uses deployTarget.configRef, which the
+# caller dual-pins alongside the uses: ref (see the caller's header).
+#
+# Tag flow: imageTag empty → docker-build resolves the 12-char commit SHA.
+# The deploy leg takes needs.build.outputs.version_tag (the tag actually
+# pushed), never the raw input, so build and deploy cannot drift.
+#
+# needs: is strict (a skipped dependency skips the dependent), so the build
+# and deploy gates restate result checks instead of relying on success() —
+# otherwise runTests: false would silently skip the build.
+
+name: app-ci-cd
+
+"on":
+  workflow_call:
+    inputs:
+      packageManager:
+        description: yarn | npm | pnpm (forwarded to node-ci)
+        type: string
+        default: npm
+      nodeVersion:
+        description: Node version for actions/setup-node
+        type: string
+        default: '22'
+      workingDirectory:
+        description: App root in the consumer repo
+        type: string
+        default: '.'
+      testCommand:
+        description: package.json script run by the test leg (e.g. test, or build-as-gate when the package has no test script)
+        type: string
+        default: test
+      runTests:
+        description: 'Run the node-ci leg (false = skip; "test: off")'
+        type: boolean
+        default: true
+      runBuild:
+        description: Run the docker-build push leg (false = gate-only graph, pushes nothing)
+        type: boolean
+        default: true
+      dockerfile:
+        description: Dockerfile path, relative to the repo root (forwarded to docker-build)
+        type: string
+        default: Dockerfile
+      registry:
+        description: Container registry host (no baked-in default host — the caller supplies its own)
+        type: string
+        required: true
+      imageName:
+        description: Image path under the registry, no tag (e.g. platform/tindahan-ledger)
+        type: string
+        required: true
+      imageTag:
+        description: Immutable tag to push (empty = 12-char commit SHA)
+        type: string
+        default: ''
+      smokeCommand:
+        description: 'Shell command run against the loaded image before push (empty = skip; "smoke: off")'
+        type: string
+        default: ''
+      runScan:
+        description: Run the jfrog-xray scan leg (needs a live JFrog backend)
+        type: boolean
+        default: false
+      runDeploy:
+        description: Run the k8s-helm-deploy leg (requires deployTarget)
+        type: boolean
+        default: false
+      deployTarget:
+        description: 'Deploy knobs object, e.g. { service: ledger-service, namespace: tindahan-app, replicaCount: 1, dry_run: false, configRef: <SHA> }'
+        type: object
+    outputs:
+      image:
+        description: Full pushed image ref (registry/name:tag)
+        value: ${{ jobs.build.outputs.image }}
+      versionTag:
+        description: Tag that was pushed
+        value: ${{ jobs.build.outputs.version_tag }}
+    secrets:
+      registry_username:
+        description: Registry login username (forwarded to docker-build / jfrog-xray)
+        required: false
+      registry_password:
+        description: Registry password/token (forwarded to docker-build / jfrog-xray)
+        required: false
+      arc_app_private_key:
+        description: App private key for the deploy leg's config checkout (forwarded to k8s-helm-deploy)
+        required: false
+      gitops_deploy_key:
+        description: Write deploy-key private half for the deploy leg's edge commit-back (forwarded to k8s-helm-deploy)
+        required: false
+
+# No concurrency here: the caller owns cancel-in-progress (gates cancel,
+# deploys serialize). Callee files carry their own repo+ref keyed groups.
+
+jobs:
+  test:
+    name: Node CI (${{ inputs.packageManager }})
+    if: ${{ inputs.runTests }}
+    permissions:
+      contents: read
+    # RAA node-ci blob pin — bump when node-ci.yml changes.
+    uses: jayr-abawag/.github/.github/workflows/node-ci.yml@c549750a9f193d511506ce7ceda817764a3c4510
+    with:
+      packageManager: ${{ inputs.packageManager }}
+      nodeVersion: ${{ inputs.nodeVersion }}
+      workingDirectory: ${{ inputs.workingDirectory }}
+      testCommand: ${{ inputs.testCommand }}
+
+  build:
+    name: Docker build (${{ inputs.imageName }})
+    needs: test
+    if: ${{ (needs.test.result == 'success' || needs.test.result == 'skipped') && inputs.runBuild }}
+    # GitHub caps a reusable workflow's GITHUB_TOKEN at what its caller
+    # granted; the nested docker-build.yml needs packages:write for the push,
+    # so re-grant it here (same shape as helm-app.yml's build job).
+    permissions:
+      contents: read
+      packages: write
+    # RAA docker-build blob pin — bump when docker-build.yml changes.
+    uses: jayr-abawag/.github/.github/workflows/docker-build.yml@c549750a9f193d511506ce7ceda817764a3c4510
+    with:
+      registry: ${{ inputs.registry }}
+      imageName: ${{ inputs.imageName }}
+      versionTag: ${{ inputs.imageTag }}
+      dockerfile: ${{ inputs.dockerfile }}
+      smokeCommand: ${{ inputs.smokeCommand }}
+    secrets:
+      registry_username: ${{ secrets.registry_username }}
+      registry_password: ${{ secrets.registry_password }}
+
+  scan:
+    name: Scan image
+    needs: build
+    if: ${{ needs.build.result == 'success' && inputs.runScan }}
+    permissions:
+      contents: read
+    # automation-config jfrog-xray pin — bump when that file changes.
+    uses: Trei-Stacks/automation-config/.github/workflows/jfrog-xray.yml@e370d9968039b872fbe8d49f8a15a3ff32776c6a
+    with:
+      dockerfile: ${{ inputs.dockerfile }}
+      auditDirs: ${{ inputs.workingDirectory }}
+    secrets:
+      registry_username: ${{ secrets.registry_username }}
+      registry_password: ${{ secrets.registry_password }}
+
+  deploy:
+    name: Deploy (${{ inputs.deployTarget.service }})
+    needs: [build, scan]
+    if: ${{ needs.build.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'skipped') && inputs.runDeploy }}
+    permissions:
+      contents: read
+    # automation-config k8s-helm-deploy pin — bump when that file changes.
+    uses: Trei-Stacks/automation-config/.github/workflows/k8s-helm-deploy.yml@e370d9968039b872fbe8d49f8a15a3ff32776c6a
+    with:
+      service: ${{ inputs.deployTarget.service }}
+      namespace: ${{ inputs.deployTarget.namespace }}
+      imageTag: ${{ needs.build.outputs.version_tag }}
+      replicaCount: ${{ inputs.deployTarget.replicaCount }}
+      dry_run: ${{ inputs.deployTarget.dry_run }}
+      configRef: ${{ inputs.deployTarget.configRef }}
+    secrets:
+      arc_app_private_key: ${{ secrets.arc_app_private_key }}
+      gitops_deploy_key: ${{ secrets.gitops_deploy_key }}

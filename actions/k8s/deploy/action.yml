@@ -1,0 +1,73 @@
+# templates/v3.0.0 — Composite implementation of the GitOps k8s deploy.
+# Consumed locally by .github/workflows/k8s-deploy.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/k8s/deploy@templates/vX.Y.Z
+# GitOps deploy: NO cluster credentials. The caller checks out the manifests
+# repo (with its write token) and this action bumps the image ref via
+# `kustomize edit set image`, commits and pushes — ArgoCD (or any pull
+# controller) applies the change. No credentials live in this action.
+# `environment:` cannot be set from inside a composite action — the calling
+# workflow job must own it so Environment protection rules (approvals) bind.
+name: 'K8s deploy (GitOps)'
+description: >-
+  Bump an image ref in the checked-out kustomize manifests, commit, push —
+  the pull controller rolls the workload out
+inputs:
+  manifests-path:
+    description: Directory holding the kustomization.yaml whose images entry is rewritten (already checked out)
+    required: true
+  image-name:
+    description: kustomize images[].name key to rewrite
+    required: true
+  image-ref:
+    description: Full new image ref (registry/name:tag)
+    required: true
+  kustomize-version:
+    description: kustomize release to install
+    required: false
+    default: v5.4.3
+  commit-message:
+    description: 'Commit message (empty = chore(deploy) bump default)'
+    required: false
+    default: ''
+outputs:
+  commit:
+    description: Manifests-repo commit SHA created by the bump
+    value: ${{ steps.bump.outputs.commit }}
+runs:
+  using: composite
+  steps:
+
+    - name: Install kustomize ${{ inputs.kustomize-version }}
+      shell: bash
+      env:
+        KUSTOMIZE_VERSION: ${{ inputs.kustomize-version }}
+      run: |
+        set -euo pipefail
+        curl -sfL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+          | tar -xz -C "${RUNNER_TEMP}"
+        sudo install "${RUNNER_TEMP}/kustomize" /usr/local/bin/kustomize
+        kustomize version
+
+    - name: Bump image ref
+      id: bump
+      shell: bash
+      working-directory: ${{ inputs.manifests-path }}
+      env:
+        IMAGE_NAME: ${{ inputs.image-name }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+      run: |
+        set -euo pipefail
+        kustomize edit set image "${IMAGE_NAME}=${IMAGE_REF}"
+        if git diff --quiet; then
+          echo "::error::kustomization.yaml already pins ${IMAGE_REF} — nothing to deploy."
+          exit 1
+        fi
+        git diff
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        MSG="${COMMIT_MESSAGE:-chore(deploy): bump ${IMAGE_NAME} to ${IMAGE_REF}}"
+        git add -A
+        git commit -m "$MSG"
+        git push
+        echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,65 @@
+# templates/v3.0.0 — Composite implementation of `terraform destroy`.
+# Twin of pipeline-templates/terraform/terraform-destroy.yml (ADO). Consumed locally
+# by .github/workflows/terraform-destroy.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/terraform/destroy@templates/vX.Y.Z
+# Caller must run actions/checkout first. Provider auth comes from env vars the
+# caller maps from secrets (azurerm OIDC: ARM_CLIENT_ID, ARM_TENANT_ID,
+# ARM_SUBSCRIPTION_ID, ARM_USE_OIDC=true). auto-approve defaults to true because
+# non-interactive CI runners cannot confirm the destroy prompt.
+name: 'Terraform destroy'
+description: 'terraform init + destroy with optional backend config / var file'
+inputs:
+  working-directory:
+    description: Terraform root to destroy
+    required: false
+    default: '.'
+  terraform-version:
+    description: Terraform version for hashicorp/setup-terraform
+    required: false
+    default: latest
+  backend-config:
+    description: '-backend-config values for init, one per line'
+    required: false
+    default: ''
+  var-file:
+    description: Variable file passed as -var-file (empty = none)
+    required: false
+    default: ''
+  auto-approve:
+    description: 'true = skip the interactive approval prompt (required in CI)'
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - name: Terraform init
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BACKEND_CONFIG: ${{ inputs.backend-config }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=("-backend-config=$line")
+        done <<< "${BACKEND_CONFIG:-}"
+        terraform init -input=false "${args[@]}"
+
+    - name: Terraform destroy
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VAR_FILE: ${{ inputs.var-file }}
+        AUTO_APPROVE: ${{ inputs.auto-approve }}
+      run: |
+        set -euo pipefail
+        args=()
+        [ "$AUTO_APPROVE" = "true" ] && args+=("-auto-approve")
+        [ -n "$VAR_FILE" ] && args+=("-var-file=$VAR_FILE")
+        exec terraform destroy -input=false "${args[@]}"

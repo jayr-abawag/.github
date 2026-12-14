@@ -1,0 +1,44 @@
+# templates/v3.0.0 — Composite implementation of `terraform init` (with backend).
+# Twin of pipeline-templates/terraform/terraform-init.yml (ADO). Consumed locally
+# by .github/workflows/terraform-init.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/terraform/init@templates/vX.Y.Z
+# Caller must run actions/checkout first. Backend auth (e.g. azurerm) comes from
+# ARM_* / GOOGLE_* / AWS_* env vars — map the caller's secrets on the step env.
+name: 'Terraform init'
+description: 'terraform init -input=false with optional -backend-config values'
+inputs:
+  working-directory:
+    description: Terraform root to initialize
+    required: false
+    default: '.'
+  terraform-version:
+    description: Terraform version for hashicorp/setup-terraform
+    required: false
+    default: latest
+  backend-config:
+    description: >-
+      -backend-config values, one per line (e.g. `key=prod.tfstate` or
+      `resource_group_group_name=rg`); empty = backend config from files only
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - name: Terraform init
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BACKEND_CONFIG: ${{ inputs.backend-config }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=("-backend-config=$line")
+        done <<< "${BACKEND_CONFIG:-}"
+        terraform init -input=false "${args[@]}"

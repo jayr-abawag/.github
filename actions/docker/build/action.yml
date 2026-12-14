@@ -1,0 +1,104 @@
+# templates/v3.0.0 — Composite implementation of the Docker build pipeline.
+# Consumed locally by .github/workflows/docker-build.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/docker/build@templates/vX.Y.Z
+# Caller must run actions/checkout first — this action starts at buildx setup.
+# Registry auth is env-based (composite actions cannot receive `secrets:`):
+# the caller maps its workflow secrets to REGISTRY_USER / REGISTRY_PASSWORD on
+# the step env — the login step reads them from process env at runtime.
+name: 'Docker build'
+description: >-
+  buildx build (gha cache) → optional smoke command → push to the registry.
+  Outputs `image` (registry/name:tag) and `version-tag`.
+inputs:
+  registry:
+    description: Container registry host
+    required: false
+    default: ghcr.io
+  image-name:
+    description: Image path under the registry, no tag (e.g. treifil/tindahan-ledger)
+    required: true
+  version-tag:
+    description: Immutable tag to build and push (short SHA, semver…)
+    required: true
+  context:
+    description: Build context
+    required: false
+    default: '.'
+  dockerfile:
+    description: Dockerfile path, relative to context
+    required: false
+    default: 'Dockerfile'
+  local-tag:
+    description: Extra local-only tag applied to the loaded image (for the smoke command; never pushed)
+    required: false
+    default: ''
+  smoke-command:
+    description: Shell command run against the loaded image before push (empty = skip)
+    required: false
+    default: ''
+outputs:
+  image:
+    description: Full pushed image ref (registry/name:tag)
+    value: ${{ steps.refs.outputs.image }}
+  version-tag:
+    description: The tag that was pushed
+    value: ${{ inputs.version-tag }}
+runs:
+  using: composite
+  steps:
+
+    - name: Compose image refs
+      id: refs
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.registry }}/${{ inputs.image-name }}:${{ inputs.version-tag }}
+        LOCAL_TAG: ${{ inputs.local-tag }}
+      run: |
+        set -euo pipefail
+        echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+        if [ -n "$LOCAL_TAG" ]; then
+          echo "build-tags=$IMAGE,$LOCAL_TAG" >> "$GITHUB_OUTPUT"
+        else
+          echo "build-tags=$IMAGE" >> "$GITHUB_OUTPUT"
+        fi
+
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Registry login
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+      run: |
+        set -euo pipefail
+        echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" \
+          --username "${REGISTRY_USER:-github-actions}" --password-stdin
+
+    - name: Build (load for optional smoke)
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.context }}/${{ inputs.dockerfile }}
+        push: false
+        load: true
+        tags: ${{ steps.refs.outputs.build-tags }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Smoke (${{ inputs.smoke-command }})
+      if: ${{ inputs.smoke-command != '' }}
+      shell: bash
+      run: ${{ inputs.smoke-command }}
+
+    - name: Push
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.context }}/${{ inputs.dockerfile }}
+        push: true
+        # only the registry tag — local-tag stays local
+        tags: ${{ steps.refs.outputs.image }}
+        # supply-chain attestations (push-only: the docker exporter on the
+        # load step cannot carry them)
+        provenance: mode=max
+        sbom: true
+        cache-from: type=gha

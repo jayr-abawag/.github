@@ -1,0 +1,121 @@
+# templates/v3.0.0 — Helm values deploy, ONE GitHub Environment per call (values bump + push + health check)
+# .github/workflows/helm-deploy.yml — reusable (workflow_call) deploy;
+# implementation lives in the composite action actions/helm/bump-values.
+# Checks out the repo owning the Helm values (the APP repo, not a manifests
+# repo) with the caller's write token, commits the new image tag into the
+# values file and pushes — the multi-source ArgoCD Application watching that
+# ref redeploys. No cluster credentials exist anywhere in this workflow.
+# Auth: the caller passes `gh_token` (contents:write on valuesRepo) as a
+# workflow_call secret — secrets cannot ride inputs. For app-repo-owned
+# values the default GITHUB_TOKEN (contents: write) suffices.
+name: helm-deploy
+
+"on":
+  workflow_call:
+    inputs:
+      environmentName:
+        description: GitHub Environment (protection rules/approvals bind here)
+        type: string
+        required: true
+      valuesRepo:
+        description: Repo owning the Helm values, as owner/name
+        type: string
+        required: true
+      valuesBranch:
+        description: Branch of valuesRepo to update
+        type: string
+        default: 'main'
+      valuesPath:
+        description: Path to the values file whose image tag is rewritten
+        type: string
+        required: true
+      imageTagPath:
+        description: yq path of the image tag inside the values file (e.g. image.tag)
+        type: string
+        required: true
+      imageRef:
+        description: Full new image ref (registry/name:tag) — docker-build's `image` output
+        type: string
+        required: true
+      healthCheckUrl:
+        description: URL to poll after push (empty = skip validation)
+        type: string
+        default: ''
+      healthCheckTimeoutSeconds:
+        description: Total seconds to wait for the health check to pass before failing
+        type: number
+        default: 300
+      healthCheckIntervalSeconds:
+        description: Seconds between health check attempts
+        type: number
+        default: 15
+      runner:
+        description: GitHub runner label
+        type: string
+        default: 'ubuntu-latest'
+    secrets:
+      gh_token:
+        description: Token with contents:write on valuesRepo
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize per deploy target: parallel bumps to the same values file
+  # would race on git push
+  group: helm-deploy-${{ inputs.valuesRepo }}-${{ inputs.valuesPath }}-${{ inputs.environmentName }}
+  cancel-in-progress: false
+
+jobs:
+  helm_deploy:
+    name: Deploy to ${{ inputs.environmentName }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    environment: ${{ inputs.environmentName }}
+    # pushes the values bump as github-actions[bot]
+    permissions:
+      contents: write
+    steps:
+
+    - name: Check out values repo
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.valuesRepo }}
+        ref: ${{ inputs.valuesBranch }}
+        token: ${{ secrets.gh_token }}
+        persist-credentials: true
+
+    - name: Bump image tag, commit, push
+      id: bump
+      # Cross-repo ref, not ./ — when this workflow is called remotely, local
+      # action paths resolve against the CALLER's workspace and would 404.
+      # Pinned by SHA, never @main: this repo cuts no template tags, so a
+      # tag ref would dangle. Bump the SHA when bump-values changes.
+      uses: jayr-abawag/.github/actions/helm/bump-values@c549750a9f193d511506ce7ceda817764a3c4510
+      with:
+        values-path: ${{ inputs.valuesPath }}
+        image-tag-path: ${{ inputs.imageTagPath }}
+        image-ref: ${{ inputs.imageRef }}
+
+    - name: Deployment validation (health check)
+      if: ${{ inputs.healthCheckUrl != '' }}
+      env:
+        HEALTH_CHECK_URL: ${{ inputs.healthCheckUrl }}
+        HEALTH_CHECK_TIMEOUT_SECONDS: ${{ inputs.healthCheckTimeoutSeconds }}
+        HEALTH_CHECK_INTERVAL_SECONDS: ${{ inputs.healthCheckIntervalSeconds }}
+      # Inline poll, not scripts/health-check.sh: the composite above ran from
+      # a cross-repo checkout — github.action_path in a plain workflow step
+      # does NOT point at this repo (the exact bug k8s-deploy.yml carries).
+      run: |
+        set -euo pipefail
+        HEALTH_CHECK_DEADLINE=$((SECONDS + HEALTH_CHECK_TIMEOUT_SECONDS))
+        while (( SECONDS < HEALTH_CHECK_DEADLINE )); do
+          if curl -fsS --max-time 5 "$HEALTH_CHECK_URL" > /dev/null; then
+            echo "OK: $HEALTH_CHECK_URL is healthy"
+            exit 0
+          fi
+          sleep "$HEALTH_CHECK_INTERVAL_SECONDS"
+        done
+        echo "::error::health check failed after $HEALTH_CHECK_TIMEOUT_SECONDS seconds: $HEALTH_CHECK_URL"
+        exit 1

@@ -1,0 +1,159 @@
+# templates/v3.0.0 — Docker CI: buildx build (gha cache) → optional smoke → registry push
+# .github/workflows/docker-build.yml — reusable (workflow_call) build.
+# Output contract: job/workflow output `image` = registry/name:tag — the ref
+# k8s-deploy.yml hands to the manifests repo. versionTag empty → 12-char
+# commit SHA tag (immutable, GitOps-friendly).
+#
+# Build pipeline is INLINED below (setup-buildx → login → load-build → smoke →
+# push) rather than calling the actions/docker/build composite: GitHub fails
+# startup validation of a reusable workflow that consumes a step-level
+# same-repo composite when the workflow is called from another repository
+# ("Unable to resolve action", regardless of ref form). The composite remains
+# for callers that want the pipeline as a step in their own workflow.
+# Registry auth is env-based: the caller maps its workflow secrets to
+# REGISTRY_PASSWORD (workflow_call secret `registry_password`).
+
+name: docker-build
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: Container registry host
+        type: string
+        default: 'ghcr.io'
+      imageName:
+        description: Image path under the registry, no tag
+        type: string
+        required: true
+      versionTag:
+        description: Immutable tag to push (empty = 12-char commit SHA)
+        type: string
+        default: ''
+      context:
+        description: Build context
+        type: string
+        default: '.'
+      dockerfile:
+        description: Dockerfile path, relative to context
+        type: string
+        default: 'Dockerfile'
+      localTag:
+        description: Extra local-only tag for the smoke command (never pushed)
+        type: string
+        default: ''
+      smokeCommand:
+        description: Shell command run against the loaded image before push (empty = skip)
+        type: string
+        default: ''
+      runner:
+        description: GitHub runner label
+        type: string
+        default: 'ubuntu-latest'
+    outputs:
+      image:
+        description: Full pushed image ref (registry/name:tag)
+        value: ${{ jobs.docker_build.outputs.image }}
+      versionTag:
+        description: Tag that was pushed
+        value: ${{ jobs.docker_build.outputs.version_tag }}
+    secrets:
+      registry_username:
+        description: Registry login username (empty → github-actions)
+        required: false
+      registry_password:
+        description: Registry password/token (mapped to REGISTRY_PASSWORD env)
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-build-${{ github.repository }}-${{ github.ref }}
+  # Tag builds push published images — queue them; branch builds are compile
+  # smokes, where newest-wins is correct
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  docker_build:
+    name: Docker build (${{ inputs.imageName }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.refs.outputs.image }}
+      version_tag: ${{ steps.tag.outputs.version_tag }}
+    steps:
+
+    - uses: actions/checkout@v4
+
+    - name: Resolve tag
+      id: tag
+      env:
+        VERSION_TAG: ${{ inputs.versionTag }}
+      run: |
+        set -euo pipefail
+        if [ -n "$VERSION_TAG" ]; then T="$VERSION_TAG"; else T="${GITHUB_SHA::12}"; fi
+        echo "version_tag=$T" >> "$GITHUB_OUTPUT"
+
+    - name: Compose image refs
+      id: refs
+      env:
+        IMAGE: ${{ inputs.registry }}/${{ inputs.imageName }}:${{ steps.tag.outputs.version_tag }}
+        LOCAL_TAG: ${{ inputs.localTag }}
+      run: |
+        set -euo pipefail
+        echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+        if [ -n "$LOCAL_TAG" ]; then
+          echo "build-tags=$IMAGE,$LOCAL_TAG" >> "$GITHUB_OUTPUT"
+        else
+          echo "build-tags=$IMAGE" >> "$GITHUB_OUTPUT"
+        fi
+
+    - uses: docker/setup-buildx-action@v3
+      # Self-signed LAN zot at 192.168.10.210:8080 presents a cert buildkit
+      # cannot verify — declare ONLY that host insecure so existing ghcr
+      # consumers keep default TLS verification.
+      with:
+        buildkitd-config-inline: |
+          [registry."192.168.10.210:8080"]
+            insecure = true
+
+    - name: Registry login
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USER: ${{ secrets.registry_username }}
+        REGISTRY_PASSWORD: ${{ secrets.registry_password }}
+      run: |
+        set -euo pipefail
+        echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" \
+          --username "${REGISTRY_USER:-github-actions}" --password-stdin
+
+    - name: Build (load for optional smoke)
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.context }}/${{ inputs.dockerfile }}
+        push: false
+        load: true
+        tags: ${{ steps.refs.outputs.build-tags }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Smoke (${{ inputs.smokeCommand }})
+      if: ${{ inputs.smokeCommand != '' }}
+      run: ${{ inputs.smokeCommand }}
+
+    - name: Push
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.context }}/${{ inputs.dockerfile }}
+        push: true
+        # only the registry tag — localTag stays local
+        tags: ${{ steps.refs.outputs.image }}
+        # attestations disabled: JFrog rejects attestation manifests with a
+        # misleading 'unauthorized' on the manifest PUT — plain images only
+        provenance: false
+        sbom: false
+        cache-from: type=gha

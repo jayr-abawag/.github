@@ -1,0 +1,152 @@
+# templates/v3.0.0 — Helm CI/CD orchestrator: Build + one values-bump Deploy job per `environments` entry
+# .github/workflows/helm-app.yml — reusable (workflow_call) orchestrator for
+# apps deployed via the central chart + app-repo-owned Helm values:
+#   build (docker-build.yml: buildx → optional smoke → registry push)
+#   + one Deploy job per `environments` entry (helm-deploy.yml: commit the new
+#   image tag into the APP repo's values file — ArgoCD's multi-source
+#   Application watches that ref and redeploys with the chart from the
+#   central chart's OCI repo).
+# Git remains the only transport; no cluster credentials anywhere.
+#
+# `environments` is a string holding a JSON array; each entry:
+#   name            GitHub Environment + deploy target label (required) —
+#                   approvals bind here via helm-deploy's `environment:`
+#   valuesPath      values FILE in valuesRepo whose image tag is bumped
+#                   (required)
+#   healthCheckUrl  optional; empty = skip the post-deploy health check
+# Secrets: registry_password (build push) and gh_token (contents:write on
+# valuesRepo) are workflow_call secrets forwarded to the right job. For
+# app-repo-owned values the default GITHUB_TOKEN (contents: write) is enough.
+name: helm-app
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: Container registry host (forwarded to docker-build.yml)
+        type: string
+        default: 'ghcr.io'
+      imageName:
+        description: Image path under the registry, no tag
+        type: string
+        required: true
+      versionTag:
+        description: Immutable tag to push (empty = 12-char commit SHA)
+        type: string
+        default: ''
+      context:
+        description: Build context
+        type: string
+        default: '.'
+      dockerfile:
+        description: Dockerfile path, relative to context
+        type: string
+        default: 'Dockerfile'
+      localTag:
+        description: Extra local-only tag for the smoke command (never pushed)
+        type: string
+        default: ''
+      smokeCommand:
+        description: Shell command run against the loaded image before push (empty = skip)
+        type: string
+        default: ''
+      valuesRepo:
+        description: Repo owning the Helm values, as owner/name (usually the app repo itself)
+        type: string
+        required: true
+      valuesBranch:
+        description: Branch of valuesRepo to update
+        type: string
+        default: 'main'
+      imageTagPath:
+        description: yq path of the image tag inside the values file (e.g. image.tag)
+        type: string
+        required: true
+      environments:
+        description: JSON array of deploy targets — see file header for the schema
+        type: string
+        default: '[]'
+      healthCheckTimeoutSeconds:
+        description: Total seconds to wait for each environment's health check before failing (forwarded to helm-deploy.yml)
+        type: number
+        default: 300
+      healthCheckIntervalSeconds:
+        description: Seconds between health check attempts (forwarded to helm-deploy.yml)
+        type: number
+        default: 15
+      runner:
+        description: GitHub runner label
+        type: string
+        default: 'ubuntu-latest'
+    secrets:
+      registry_username:
+        description: Registry login username — forwarded to docker-build.yml
+        required: false
+      registry_password:
+        description: Registry password/token — forwarded to docker-build.yml
+        required: false
+      gh_token:
+        description: Token with contents:write on valuesRepo — forwarded to helm-deploy.yml
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helm-app-${{ github.repository }}-${{ github.ref }}
+  # Job timeouts live in docker-build.yml/helm-deploy.yml: reusable-workflow
+  # jobs can't carry timeout-minutes
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build
+    # GitHub caps a reusable workflow's GITHUB_TOKEN at what its caller
+    # granted; this job's nested docker-build.yml needs packages:write for the
+    # registry push, so re-grant it here — the workflow-level contents:read
+    # would otherwise cap it and the whole graph fails validation on trigger.
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      registry: ${{ inputs.registry }}
+      imageName: ${{ inputs.imageName }}
+      versionTag: ${{ inputs.versionTag }}
+      context: ${{ inputs.context }}
+      dockerfile: ${{ inputs.dockerfile }}
+      localTag: ${{ inputs.localTag }}
+      smokeCommand: ${{ inputs.smokeCommand }}
+      runner: ${{ inputs.runner }}
+    secrets:
+      registry_password: ${{ secrets.registry_password }}
+      registry_username: ${{ secrets.registry_username }}
+
+  deploy:
+    name: deploy-${{ matrix.env.name }}
+    needs: build
+    if: ${{ inputs.environments != '[]' && inputs.environments != '' }}
+    strategy:
+      fail-fast: false
+      # Multiple targets usually bump the SAME values repo; parallel legs
+      # race on git push (second push lands non-fast-forward). Serialize.
+      max-parallel: 1
+      matrix:
+        env: ${{ fromJson(inputs.environments) }}
+    # must cover the callee's contents:write or trigger-time validation fails
+    permissions:
+      contents: write
+    uses: ./.github/workflows/helm-deploy.yml
+    with:
+      environmentName: ${{ matrix.env.name }}
+      valuesRepo: ${{ inputs.valuesRepo }}
+      valuesBranch: ${{ inputs.valuesBranch }}
+      valuesPath: ${{ matrix.env.valuesPath }}
+      imageTagPath: ${{ inputs.imageTagPath }}
+      imageRef: ${{ needs.build.outputs.image }}
+      healthCheckUrl: ${{ matrix.env.healthCheckUrl || '' }}
+      healthCheckTimeoutSeconds: ${{ inputs.healthCheckTimeoutSeconds }}
+      healthCheckIntervalSeconds: ${{ inputs.healthCheckIntervalSeconds }}
+      runner: ${{ inputs.runner }}
+    secrets:
+      gh_token: ${{ secrets.gh_token }}

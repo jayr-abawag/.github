@@ -1,0 +1,76 @@
+# templates/v3.0.0 — Composite implementation of the Helm values deploy.
+# Consumed locally by .github/workflows/helm-deploy.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/helm/bump-values@templates/vX.Y.Z
+# GitOps deploy: NO cluster credentials. The caller checks out the repo that
+# owns the app's Helm values (with its write token) and this action rewrites
+# the image tag with yq, commits and pushes — ArgoCD's multi-source
+# Application watches the values ref and rolls the workload out.
+# `environment:` cannot be set from inside a composite action — the calling
+# workflow job must own it so Environment protection rules (approvals) bind.
+name: 'Helm values deploy (GitOps)'
+description: >-
+  Rewrite the image tag in the checked-out Helm values file, commit, push —
+  the pull controller rolls the workload out
+inputs:
+  values-path:
+    description: Path to the values file whose image tag is rewritten (already checked out)
+    required: true
+  image-tag-path:
+    description: yq path of the image tag (e.g. image.tag)
+    required: true
+  image-ref:
+    description: Full new image ref (registry/name:tag); only the tag is written
+    required: true
+  commit-message:
+    description: 'Commit message (empty = chore(deploy) bump default)'
+    required: false
+    default: ''
+outputs:
+  commit:
+    description: Values-repo commit SHA created by the bump
+    value: ${{ steps.bump.outputs.commit }}
+runs:
+  using: composite
+  steps:
+
+    - name: Install yq
+      shell: bash
+      env:
+        YQ_VERSION: v4.44.3
+      run: |
+        set -euo pipefail
+        curl -sfL "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+          -o "${RUNNER_TEMP}/yq"
+        sudo install "${RUNNER_TEMP}/yq" /usr/local/bin/yq
+        yq --version
+
+    - name: Bump image tag
+      id: bump
+      shell: bash
+      env:
+        VALUES_PATH: ${{ inputs.values-path }}
+        IMAGE_TAG_PATH: ${{ inputs.image-tag-path }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+      run: |
+        set -euo pipefail
+        TAG="${IMAGE_REF##*:}"
+        if [ -z "$TAG" ] || [ "$TAG" = "$IMAGE_REF" ]; then
+          echo "::error::image-ref '$IMAGE_REF' carries no :tag"
+          exit 1
+        fi
+        # yq paths need a leading dot; callers write image.tag
+        YQ_PATH=".${IMAGE_TAG_PATH#.}"
+        yq -i "${YQ_PATH} = \"${TAG}\"" "$VALUES_PATH"
+        if git diff --quiet; then
+          echo "::notice::values already pins ${TAG} — already deployed, validating"
+          exit 0
+        fi
+        git diff
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        MSG="${COMMIT_MESSAGE:-chore(deploy): bump image tag to ${TAG}}"
+        git add -A
+        git commit -m "$MSG"
+        git push
+        echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

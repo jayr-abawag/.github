@@ -1,0 +1,67 @@
+# templates/v3.0.0 — Composite implementation of `terraform apply`.
+# Twin of pipeline-templates/terraform/terraform-apply.yml (ADO). Consumed locally
+# by .github/workflows/terraform-apply.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/terraform/apply@templates/vX.Y.Z
+# Caller must run actions/checkout first. Provider auth comes from env vars the
+# caller maps from secrets (azurerm OIDC: ARM_CLIENT_ID, ARM_TENANT_ID,
+# ARM_SUBSCRIPTION_ID, ARM_USE_OIDC=true). Default path applies a plan file
+# produced by the plan action; set plan-file to '' to apply directly from vars.
+name: 'Terraform apply'
+description: 'terraform init + apply (-auto-approve) from a plan file or var file'
+inputs:
+  working-directory:
+    description: Terraform root to apply
+    required: false
+    default: '.'
+  terraform-version:
+    description: Terraform version for hashicorp/setup-terraform
+    required: false
+    default: latest
+  backend-config:
+    description: '-backend-config values for init, one per line'
+    required: false
+    default: ''
+  plan-file:
+    description: Plan file (from the plan action) inside working-directory; empty = apply from var files
+    required: false
+    default: tfplan
+  var-file:
+    description: Variable file for direct apply (used when plan-file is empty)
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - name: Terraform init
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BACKEND_CONFIG: ${{ inputs.backend-config }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=("-backend-config=$line")
+        done <<< "${BACKEND_CONFIG:-}"
+        terraform init -input=false "${args[@]}"
+
+    - name: Terraform apply
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PLAN_FILE: ${{ inputs.plan-file }}
+        VAR_FILE: ${{ inputs.var-file }}
+      run: |
+        set -euo pipefail
+        if [ -n "$PLAN_FILE" ]; then
+          exec terraform apply -input=false -auto-approve "$PLAN_FILE"
+        fi
+        args=()
+        [ -n "$VAR_FILE" ] && args+=("-var-file=$VAR_FILE")
+        exec terraform apply -input=false -auto-approve "${args[@]}"

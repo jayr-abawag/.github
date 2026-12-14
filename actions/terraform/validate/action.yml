@@ -1,0 +1,60 @@
+# templates/v3.0.0 — Composite implementation of the Terraform validation gate.
+# Twin of pipeline-templates/terraform/terraform-validate.yml (ADO). Consumed
+# locally by .github/workflows/terraform-validate.yml; remotely usable as
+# uses: jayr-abawag/reusable-automation-actions/actions/terraform/validate@templates/vX.Y.Z
+# Caller must run actions/checkout first.
+name: 'Terraform validate'
+description: 'fmt -check / init (no backend) / validate / tflint / checkov per Terraform root'
+inputs:
+  working-directory:
+    description: Terraform root to validate (module dir or repo root)
+    required: false
+    default: '.'
+  terraform-version:
+    description: Terraform version for hashicorp/setup-terraform
+    required: false
+    default: latest
+  tflint-version:
+    description: tflint version for terraform-linters/setup-tflint
+    required: false
+    default: latest
+runs:
+  using: composite
+  steps:
+
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - name: Terraform fmt
+      shell: bash
+      run: terraform fmt -check -recursive
+      working-directory: ${{ inputs.working-directory }}
+
+    - name: Terraform init (no backend)
+      shell: bash
+      run: terraform init -backend=false -input=false
+      working-directory: ${{ inputs.working-directory }}
+
+    - name: Terraform validate
+      shell: bash
+      run: terraform validate
+      working-directory: ${{ inputs.working-directory }}
+
+    - name: Setup tflint
+      uses: terraform-linters/setup-tflint@v4
+      with:
+        tflint_version: ${{ inputs.tflint-version }}
+
+    - name: tflint
+      shell: bash
+      run: |
+        set -euo pipefail
+        tflint --init
+        tflint --chdir=${{ inputs.working-directory }}
+
+    - name: checkov
+      uses: bridgecrewio/checkov-action@v12
+      with:
+        directory: ${{ inputs.working-directory }}
