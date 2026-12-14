@@ -20,12 +20,12 @@ Access requires user-level Actions access on this repo (per the probe finding).
   `environments` entry (GitOps values-bump model)
 - `.github/workflows/app-ci-cd.yml` — orchestrator: node-ci → docker-build →
   optional scan → direct-to-cluster deploy, with `runTests`/`runBuild`/
-  `runScan`/`runDeploy` leg flags and a `deployTarget` object
+  `runScan`/`runDeploy` leg flags and flat deploy inputs (`service`, `namespace`,
+  `replicaCount`, `environment`, `dry_run`, `configRef`)
 - `.github/workflows/node-ci.yml` — Node install (yarn 4 / npm / pnpm) → lint → test
-
 Provenance: copied from `Trei-Stacks/automation-config` (the
 `templates/v3.0.0` line). Repo-dedicated workflows (CI, release, chart-publish,
-fleet-monitor, jfrog-xray, update-release-notes, k8s-helm-deploy) stay there.
+fleet-monitor, update-release-notes) stay there.
 
 ## Usage
 

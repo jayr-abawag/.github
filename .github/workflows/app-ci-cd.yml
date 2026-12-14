@@ -120,6 +120,11 @@ name: app-ci-cd
         type: boolean
         default: false
         required: false
+      environment:
+        description: Deployment environment, required when runDeploy (forwarded to k8s-helm-deploy; selects caller/charts/env/values-<environment>.yaml)
+        type: string
+        default: prd
+        required: false
       configRef:
         description: automation-config SHA for the chart checkout, required when runDeploy (forwarded to k8s-helm-deploy)
         type: string
@@ -206,13 +211,14 @@ jobs:
     permissions:
       contents: read
     # public-home k8s-helm-deploy pin — bump when that file changes.
-    uses: jayr-abawag/.github/.github/workflows/k8s-helm-deploy.yml@230b8f48afdc20f64f0ca2adf3613f384b553cdb
+    uses: jayr-abawag/.github/.github/workflows/k8s-helm-deploy.yml@16b495366bc256f4dacbb0f0f8b2eb03ff08f60a
     with:
       service: ${{ inputs.service }}
       namespace: ${{ inputs.namespace }}
       imageTag: ${{ needs.build.outputs.version_tag }}
       replicaCount: ${{ inputs.replicaCount }}
       dry_run: ${{ inputs.dry_run }}
+      environment: ${{ inputs.environment }}
       configRef: ${{ inputs.configRef }}
     secrets:
       arc_app_private_key: ${{ secrets.arc_app_private_key }}
