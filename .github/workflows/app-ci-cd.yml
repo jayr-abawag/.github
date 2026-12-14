@@ -3,6 +3,8 @@
 # Composes node-ci → docker-build → optional jfrog-xray scan → k8s-helm-deploy
 # with needs: chaining. No repo-specific default lives in this file: the
 # registry, imageName, and every deploy knob arrive from the caller.
+# k8s-helm-deploy + jfrog-xray now live in this repo (public) so nested
+# resolution succeeds for every caller; platform chart data stays private.
 #
 # Leg selection (booleans; the safe CI/CD split is the default):
 #   runTests  (default true)  — node-ci leg (install + `testCommand`).
@@ -21,8 +23,8 @@
 # fails GitHub startup validation when called from another repository
 # ("Unable to resolve action", no diagnostic). RAA pins below track the
 # node-ci/docker-build blobs — bump them when those files change; the
-# automation-config pin tracks k8s-helm-deploy/jfrog-xray the same way. The
-# chart checkout inside k8s-helm-deploy uses configRef, which the
+# k8s-helm-deploy/jfrog-xray pins below track this repo's copies the same
+# way. The chart checkout inside k8s-helm-deploy uses configRef, which the
 # caller dual-pins alongside the uses: ref (see the caller's header).
 #
 # Tag flow: imageTag empty → docker-build resolves the 12-char commit SHA.
@@ -188,8 +190,8 @@ jobs:
     if: ${{ needs.build.result == 'success' && inputs.runScan }}
     permissions:
       contents: read
-    # automation-config jfrog-xray pin — bump when that file changes.
-    uses: Trei-Stacks/automation-config/.github/workflows/jfrog-xray.yml@e370d9968039b872fbe8d49f8a15a3ff32776c6a
+    # public-home jfrog-xray pin — bump when that file changes.
+    uses: jayr-abawag/.github/.github/workflows/jfrog-xray.yml@230b8f48afdc20f64f0ca2adf3613f384b553cdb
     with:
       dockerfile: ${{ inputs.dockerfile }}
       auditDirs: ${{ inputs.workingDirectory }}
@@ -203,8 +205,8 @@ jobs:
     if: ${{ needs.build.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'skipped') && inputs.runDeploy }}
     permissions:
       contents: read
-    # automation-config k8s-helm-deploy pin — bump when that file changes.
-    uses: Trei-Stacks/automation-config/.github/workflows/k8s-helm-deploy.yml@e370d9968039b872fbe8d49f8a15a3ff32776c6a
+    # public-home k8s-helm-deploy pin — bump when that file changes.
+    uses: jayr-abawag/.github/.github/workflows/k8s-helm-deploy.yml@230b8f48afdc20f64f0ca2adf3613f384b553cdb
     with:
       service: ${{ inputs.service }}
       namespace: ${{ inputs.namespace }}
